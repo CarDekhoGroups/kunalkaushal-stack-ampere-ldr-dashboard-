@@ -173,14 +173,18 @@ const {createElement:ce,useState,useEffect,useMemo,useCallback,useRef,Fragment}=
    CONFIG — update these before deploying
    ═══════════════════════════════════════════ */
 const FIREBASE_CONFIG = {
-  apiKey:            "AIzaSyCyDjEuGhqWFoexKQRdb5AU_0DkUZ_C45E",
-  authDomain:        "ampere-ldr-dashboard.firebaseapp.com",
-  projectId:         "ampere-ldr-dashboard",
-  storageBucket:     "ampere-ldr-dashboard.firebasestorage.app",
-  messagingSenderId: "229649084257",
-  appId:             "1:229649084257:web:4ea35d35f06f6a1fc2df20",
-  measurementId:     "G-CKE0X6GQY6"
+  apiKey:            "AIzaSyBaWZz8Y3RAsdJ_uSAYOO1h4owFNSHhKPk",
+  authDomain:        "bd-ldr-dashboards.firebaseapp.com",
+  projectId:         "bd-ldr-dashboards",
+  storageBucket:     "bd-ldr-dashboards.firebasestorage.app",
+  messagingSenderId: "1051099492061",
+  appId:             "1:1051099492061:web:bfe9cd3db415b162803534",
 };
+// Sign-in: Google accounts. Admin emails are admins automatically; company (@girnarsoft) emails start as viewer,
+// everyone else as pending until an admin approves them in the Users panel (roles: admin, full, viewer, client).
+const ADMIN_EMAILS = ["utkarsh.kumar@girnarsoft.com", "aditya.kumar@girnarsoft.com", "aabhas.gugnani@girnarsoft.com"];
+const USERS_COL = 'ampere_users';
+const MANAGER_ROLES = ['admin', 'full'];   // may open the Users panel
 
 // Google Sheets public CSV export URLs
 const AMPERE_LEAD_URL    = "https://docs.google.com/spreadsheets/d/1MdlYzXsJ1rAZ1PfVDNXE7n8IGaHQuoW25QHh3tq6XRc/export?format=csv&gid=0";
@@ -969,16 +973,13 @@ function PivotTab({ rawFiltered }) {
    LOGIN SCREEN
    ═══════════════════════════════════════════ */
 function Login() {
-  const [email, setEmail] = useState('');
-  const [pw, setPw] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const submit = async e => {
-    e.preventDefault();
+  const google = async () => {
     setErr(''); setBusy(true);
-    try { await fbAuth.signInWithEmailAndPassword(email, pw); }
-    catch(ex) { setErr(ex.message || 'Login failed'); }
+    try { await fbAuth.signInWithPopup(new firebase.auth.GoogleAuthProvider()); }
+    catch(ex) { if (ex.code !== 'auth/popup-closed-by-user') setErr(ex.message || 'Sign-in failed'); }
     setBusy(false);
   };
 
@@ -992,17 +993,71 @@ function Login() {
         )
       ),
       err && ce('div', { className:'auth-error' }, err),
-      ce('form', { onSubmit:submit },
-        ce('div', { className:'form-group' },
-          ce('label', { className:'form-label' }, 'Email'),
-          ce('input', { className:'form-input', type:'email', value:email, onChange:e=>setEmail(e.target.value), required:true, autoFocus:true })
-        ),
-        ce('div', { className:'form-group' },
-          ce('label', { className:'form-label' }, 'Password'),
-          ce('input', { className:'form-input', type:'password', value:pw, onChange:e=>setPw(e.target.value), required:true })
-        ),
-        ce('button', { className:'btn-primary', type:'submit', disabled:busy }, busy ? 'Signing in…' : 'Sign In')
-      )
+      ce('button', { className:'btn-primary', type:'button', onClick:google, disabled:busy }, busy ? 'Signing in…' : 'Sign in with Google'),
+      ce('div', { style:{fontSize:11,color:'var(--text3)',marginTop:12,textAlign:'center',lineHeight:1.5} },
+        'Use your company Google account. New users get access once an admin approves them.')
+    )
+  );
+}
+
+/* ═══════════════════════════════════════════
+   USER ACCESS
+   ═══════════════════════════════════════════ */
+const isAdminEmail = e => ADMIN_EMAILS.includes((e||'').toLowerCase());
+const isCompanyEmail = e => (e||'').toLowerCase().endsWith('@girnarsoft.com');
+
+// First sign-in creates the user's access record; admin emails stay admin; pending company users become viewers.
+async function ensureUserDoc(user) {
+  const ref = fbDb.collection(USERS_COL).doc(user.uid);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    return ref.set({ email:user.email, displayName:user.displayName||user.email, photoURL:user.photoURL||'',
+      role: isAdminEmail(user.email) ? 'admin' : isCompanyEmail(user.email) ? 'viewer' : 'pending',
+      createdAt: firebase.firestore.FieldValue.serverTimestamp() });
+  }
+  const d = snap.data(), up = {};
+  if (d.email !== user.email || d.displayName !== (user.displayName||user.email)) { up.email = user.email; up.displayName = user.displayName||user.email; up.photoURL = user.photoURL||''; }
+  if (isAdminEmail(user.email) && d.role !== 'admin') up.role = 'admin';
+  else if (isCompanyEmail(user.email) && d.role === 'pending') up.role = 'viewer';
+  if (Object.keys(up).length) return ref.update(up);
+}
+
+const ROLE_OPTS = [['pending','Pending (no access)'],['client','Client'],['viewer','Viewer'],['full','Full'],['admin','Admin']];
+
+function UsersPanel({ me, onClose }) {
+  const [users, setUsers] = useState(null);
+  const [err, setErr] = useState('');
+  useEffect(() => fbDb.collection(USERS_COL).orderBy('createdAt','asc').onSnapshot(
+    snap => setUsers(snap.docs.map(d => ({ uid:d.id, ...d.data() }))),
+    e => setErr(e.message)), []);
+  const act = p => p.catch(e => setErr(e.message));
+  const setRole = (uid, role) => act(fbDb.collection(USERS_COL).doc(uid).update({ role }));
+  const remove = (u) => { if (window.confirm('Remove ' + u.email + '? They will have to request access again.')) act(fbDb.collection(USERS_COL).doc(u.uid).delete()); };
+  const list = (users||[]).slice().sort((a,b) => (a.role==='pending'?0:1)-(b.role==='pending'?0:1));
+  const pending = list.filter(u => u.role==='pending').length;
+  const cell = { padding:'8px 10px', borderBottom:'1px solid var(--border)', fontSize:12, textAlign:'left' };
+  return ce('div', { className:'content' },
+    ce('div', { style:{display:'flex',alignItems:'center',gap:12,marginBottom:12} },
+      ce('div', { style:{fontSize:16,fontWeight:600} }, 'Users'),
+      ce('span', { style:{fontSize:12,color:'var(--text2)'} }, users ? `${users.length} total · ${pending} waiting for approval` : 'Loading…'),
+      ce('div', { style:{flex:1} }),
+      ce('button', { className:'btn-sm', onClick:onClose }, '← Back to dashboard')),
+    err && ce('div', { className:'auth-error' }, err),
+    ce('div', { style:{fontSize:11,color:'var(--text3)',marginBottom:10} },
+      'Client = OEM view (Planned vs Delivery, no source split) · Viewer = all tabs except Source / Pivot · Full and Admin = everything, and can manage users.'),
+    ce('table', { style:{width:'100%',borderCollapse:'collapse',background:'var(--card)',borderRadius:8} },
+      ce('thead', null, ce('tr', null, ['User','Role','Requested',''].map(h => ce('th', { key:h, style:{...cell,color:'var(--text2)',fontWeight:600} }, h)))),
+      ce('tbody', null, list.map(u => ce('tr', { key:u.uid },
+        ce('td', { style:cell }, ce('div', { style:{fontWeight:500} }, u.displayName||u.email), ce('div', { style:{color:'var(--text3)',fontSize:11} }, u.email)),
+        ce('td', { style:cell }, (u.uid === me.uid || isAdminEmail(u.email))
+          ? ce('span', { style:{color:'var(--text2)'} }, u.role + (isAdminEmail(u.email) ? ' (fixed)' : ' (you)'))
+          : ce('select', { value:u.role||'pending', onChange:e => setRole(u.uid, e.target.value),
+              style:{background:'var(--bg3)',color:'var(--text)',border:'1px solid var(--border2)',borderRadius:4,padding:'3px 6px',fontSize:12} },
+              ROLE_OPTS.map(([v,l]) => ce('option', { key:v, value:v }, l)))),
+        ce('td', { style:{...cell,color:'var(--text3)'} }, u.createdAt && u.createdAt.toDate ? u.createdAt.toDate().toLocaleDateString('en-IN') : '—'),
+        ce('td', { style:cell }, (u.uid === me.uid || isAdminEmail(u.email)) ? null :
+          ce('button', { className:'btn-sm', onClick:() => remove(u) }, 'Remove'))
+      )))
     )
   );
 }
@@ -1017,6 +1072,7 @@ function App() {
   const [mode,  setMode]  = useState('create');
   const [filters, setF]   = useState({ months:new Set(), sources:new Set(), models:new Set(), states:new Set(), cities:new Set(), callType:'all' });
   const [tab,   setTab]   = useState('overview');
+  const [showUsers, setShowUsers] = useState(false);
 
   const role       = auth.role;
   const clientMode = role === 'client';
@@ -1025,14 +1081,16 @@ function App() {
   // ── Auth ──
   useEffect(() => {
     if (!fbAuth) { setAuth({ loading:false, user:null, role:null }); return; }
-    return fbAuth.onAuthStateChanged(async user => {
+    let unsubRole = null;
+    const unsubAuth = fbAuth.onAuthStateChanged(async user => {
+      if (unsubRole) { unsubRole(); unsubRole = null; }
       if (!user) { setAuth({ loading:false, user:null, role:null }); return; }
-      try {
-        const snap = await fbDb.collection('users').doc(user.uid).get();
-        const r = snap.exists ? (snap.data().role || 'pending') : 'pending';
-        setAuth({ loading:false, user, role:r });
-      } catch { setAuth({ loading:false, user, role:'pending' }); }
+      try { await ensureUserDoc(user); } catch (e) { console.warn('[access] could not save the access record:', e.message); }
+      unsubRole = fbDb.collection(USERS_COL).doc(user.uid).onSnapshot(
+        snap => setAuth({ loading:false, user, role: snap.exists ? (snap.data().role || 'pending') : 'pending' }),
+        () => setAuth({ loading:false, user, role:'pending' }));
     });
+    return () => { unsubAuth(); if (unsubRole) unsubRole(); };
   }, []);
 
   // ── Auto-sync after login ──
@@ -1085,9 +1143,13 @@ function App() {
     ce('div',{className:'pending-screen'},
       ce('div',{className:'pending-icon'},'⏳'),
       ce('div',{className:'pending-title'},'Access Pending'),
-      ce('div',{className:'pending-sub'},'Your account is pending activation. Contact your administrator.')
+      ce('div',{className:'pending-sub'},'Your request for '+auth.user.email+' has been sent. This page opens by itself once an admin approves it.')
     )
   );
+  const canManage = MANAGER_ROLES.includes(role);
+  if (showUsers && canManage) return ce('div',{className:'app'},
+    Header(auth, role, null, doSync, logout),
+    ce(UsersPanel, { me:auth.user, onClose:()=>setShowUsers(false) }));
   if (sync.status==='syncing') return ce('div',{style:{height:'100vh',display:'flex',flexDirection:'column',background:'var(--bg)'}},
     Header(auth, role, null, doSync, logout),
     ce('div',{className:'sync-screen'},ce('div',{className:'sync-spinner'}),ce('div',{className:'sync-msg'},sync.msg))
@@ -1129,6 +1191,7 @@ function App() {
       ce('span', { className:'badge '+badgeCls }, badgeLbl),
       ce('span',{style:{width:8}}),
       ce('button', { className:'btn-sm', onClick:doSync }, '↻ Sync'),
+      canManage && ce('button', { className:'btn-sm', onClick:()=>setShowUsers(true), style:{marginLeft:4} }, '👥 Users'),
       ce('button', { className:'btn-sm', onClick:logout, style:{marginLeft:4} }, '→ Logout'),
     ),
     // Filter bar
